@@ -66,6 +66,10 @@ from .protocol_compatibility import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Seconds to wait for an explicit pre-login authentication state. C6.18 never
+# sends one, so a short wait keeps the whole exchange inside the PIN window.
+EVB034_AUTH_STATE_WAIT = 2.0
+
 
 @dataclass(frozen=True)
 class _ValveGattProfile:
@@ -1992,10 +1996,21 @@ class ValveConnection:
             if self._authentication_failed:
                 return False
             state = identification.get("as")
-            async with asyncio.timeout(9):
-                while state is None:
-                    identification.update(await session.next_packet())
-                    state = identification.get("as")
+            try:
+                async with asyncio.timeout(EVB034_AUTH_STATE_WAIT):
+                    while state is None:
+                        identification.update(await session.next_packet())
+                        state = identification.get("as")
+            except TimeoutError:
+                # C6.18 firmware never reports ``as`` before login and only
+                # sends E0 keepalives. CsBleViewModel.write sends the PIN
+                # whenever the session is not authenticated, so treat a
+                # missing state as "not authenticated" instead of failing.
+                _LOGGER.debug(
+                    "Valve %s did not report an authentication state; sending passcode",
+                    self._address,
+                )
+                state = 1
             if type(state) is not int or state not in (1, 2):
                 return False
             if state == 1:
@@ -2297,6 +2312,16 @@ class ValveConnection:
         is_clack = previous.is_clack_valve
         if clack in (0, 1):
             is_clack = bool(clack)
+            updates["is_clack_valve"] = is_clack
+        elif (
+            is_clack is None and firmware == 618 and integer(packet, "as") == 2
+            and "dlcf" not in packet
+            and not (advertisement.name or "").startswith("CL_")
+        ):
+            # C6.18 never sends dlic, even after login. Once authenticated,
+            # no Clack firmware and no Clack-branded name means a standard
+            # Chandler valve, so the valve type (and its entities) can resolve.
+            is_clack = False
             updates["is_clack_valve"] = is_clack
         if valve_type is None and is_clack is not None and advertisement.model == "Evb034":
             valve_type = advertisement.valve_type_full

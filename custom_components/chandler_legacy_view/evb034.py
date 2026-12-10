@@ -61,7 +61,10 @@ def frame_payload(payload: bytes, size: int) -> tuple[bytes, ...]:
         end = offset + size - 3
         header = (0x80 if offset == 0 else 0) | (0x40 if end >= len(payload) else 0)
         body = bytes((header,)) + payload[offset:end]
-        chunks.append(body + crc_hqx(body, 0xFFFF).to_bytes(2, "little"))
+        # CsBleQueueProcessor.addChunkToQueue appends the CRC with
+        # CsBitUtilities.shortToByteArray, which is big-endian. Inbound frames
+        # (processDataPacket) are little-endian; the two directions differ.
+        chunks.append(body + crc_hqx(body, 0xFFFF).to_bytes(2, "big"))
     return tuple(chunks)
 
 

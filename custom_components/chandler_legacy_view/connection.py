@@ -53,7 +53,8 @@ from .entity import advertisement_is_clack_valve
 from .models import ValveAdvertisement, ValveCapabilities, ValveCycleStatus, ValveDashboardData
 from .evb034 import Evb034ProtocolError, Evb034Session
 from .evb034_data import (
-    CYCLE_FIELDS, READING_FIELDS, READING_KEYS, cycle_value, decode_dashboard, integer,
+    C618_FIRMWARE, CYCLE_FIELDS, READING_FIELDS, READING_KEYS, c618_idle_inferred, cycle_value,
+    decode_dashboard, integer,
     valid_reading_keys,
 )
 from .freshness import FreshnessPolicy, ReadingFreshness, READINGS, RECOVERY_ALLOWANCE
@@ -1996,12 +1997,20 @@ class ValveConnection:
             if self._authentication_failed:
                 return False
             state = identification.get("as")
+            # Only C6.18 has hardware evidence of omitting ``as``. Other
+            # firmware keeps the original 9-second wait and fails on timeout,
+            # so a PIN is never sent against an unconfirmed session state.
+            omits_auth_state = integer(identification, "dlf") == C618_FIRMWARE
             try:
-                async with asyncio.timeout(EVB034_AUTH_STATE_WAIT):
+                async with asyncio.timeout(
+                    EVB034_AUTH_STATE_WAIT if omits_auth_state else 9
+                ):
                     while state is None:
                         identification.update(await session.next_packet())
                         state = identification.get("as")
             except TimeoutError:
+                if not omits_auth_state:
+                    raise
                 # C6.18 firmware never reports ``as`` before login and only
                 # sends E0 keepalives. CsBleViewModel.write sends the PIN
                 # whenever the session is not authenticated, so treat a
@@ -2194,7 +2203,12 @@ class ValveConnection:
             return
         if advanced:
             # Valid data establishes session liveness for ordinary readings.
-            self._freshness.renew_session(self._evb034_eligible - {CYCLE_READING}, received)
+            renewed = self._evb034_eligible - {CYCLE_READING}
+            if CYCLE_READING in self._evb034_eligible and self._c618_idle_cycle():
+                # C6.18 repeats cycle fields only when they change, so an idle
+                # cycle is confirmed by the session's other live traffic.
+                renewed = renewed | {CYCLE_READING}
+            self._freshness.renew_session(renewed, received)
         baseline = {**identity, **self._evb034_received_readings}
         data = self._decode_evb034_dashboard(baseline, firmware, clack=is_clack)
         eligible = {
@@ -2242,6 +2256,15 @@ class ValveConnection:
                 packet = {**packet, "grs": None}
         return decode_dashboard(packet, firmware, clack=clack, capabilities=self._entity_capabilities)
 
+    def _c618_idle_cycle(self) -> bool:
+        """Return whether the session's cycle is the inferred C6.18 idle state."""
+        identity = self._evb034_packet or {}
+        firmware = integer(identity, "dlf")
+        clack = integer(identity, "dlic") == 1 or self._entity_capabilities.is_clack_valve is True
+        return firmware is not None and c618_idle_inferred(
+            self._evb034_received_readings, firmware, clack=clack,
+        )
+
     def _confirm_evb034_cycle(self, cycle: ValveCycleStatus | None) -> None:
         if cycle is None:
             self._evb034_eligible.discard(CYCLE_READING)
@@ -2251,6 +2274,12 @@ class ValveConnection:
             self._evb034_received_times[key] for key in CYCLE_FIELDS
             if self._evb034_received_readings.get(key) is not None
         )
+        if self._c618_idle_cycle() and self._evb034_last_update_time is not None:
+            # An idle C6.18 valve does not repeat unchanged cycle fields, so
+            # its latest live traffic is the newest evidence for the cycle.
+            # Using only the old field receipt would leave the reading
+            # expired after a silence gap even once traffic resumes.
+            received = max(received, self._evb034_last_update_time)
         self._freshness.confirm({CYCLE_READING: received})
 
     def _discard_previous_cycle_fields(

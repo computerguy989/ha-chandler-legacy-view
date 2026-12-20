@@ -4,7 +4,7 @@ import pytest
 
 from custom_components.chandler_legacy_view.evb034 import Evb034ProtocolError, Evb034Session
 from ble import NOTIFY, WRITE
-from evb034_packets import frames
+from evb034_packets import command_frames, frames
 from packets import EVB034_622
 from test_evb034_authentication import setup_valve
 from test_evb034_sessions import newer_connection
@@ -77,7 +77,7 @@ async def test_timeout_status_restarts_the_whole_command_after_an_acked_chunk(
 ):
     session, client, valve = packet_session
     payload = b'{"dwh":20,"ddo":5,"gbre":1}'
-    chunks = frames(payload)
+    chunks = command_frames(payload)
     assert len(chunks) == 2
     valve.chunk_acknowledgements.extend([b"\xcc", status, b"\xcc", b"\xcc"])
     before = len(valve.writes)

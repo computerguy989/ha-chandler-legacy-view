@@ -84,6 +84,35 @@ def _battery_capacity(raw: float) -> int:
     return 0
 
 
+# C6.18 is the only firmware with hardware evidence for this behavior
+# (sharwell/ha-chandler-legacy-view#121): while the valve sits idle in
+# service it reports position and countdown but never sends ``gra``/``grs``.
+C618_FIRMWARE = 618
+
+
+def c618_idle_inferred(packet: Mapping, firmware: int, *, clack: bool = False) -> bool:
+    """Return whether an idle C6.18 cycle must be inferred from position data.
+
+    True only for a non-Clack valve on firmware 618 when ``gra`` (regeneration
+    active) and ``grs`` (motion) are both absent from ``packet``, the valve
+    reports position 0 with no countdown remaining, and neither brine soak
+    (``dps``) nor aeration (``dria``) is active. A key that is present with an
+    invalid or discarded value (None) is not an omission and blocks the
+    inference, as does any explicit cycle report. Other firmware keeps the
+    reference interpretation.
+    """
+    return (
+        firmware == C618_FIRMWARE
+        and not clack
+        and "gra" not in packet
+        and "grs" not in packet
+        and cycle_value(packet, "drcp") == 0
+        and cycle_value(packet, "drtr") == 0
+        and not cycle_value(packet, "dps")
+        and not cycle_value(packet, "dria")
+    )
+
+
 def decode_dashboard(
     packet: Mapping, firmware: int, *, clack: bool = False,
     capabilities: ValveCapabilities | None = None,
@@ -134,6 +163,9 @@ def decode_dashboard(
     if raw_battery is not None:
         values["battery_capacity"] = _battery_capacity(raw_battery)
     if capabilities is not None:
+        if c618_idle_inferred(packet, firmware, clack=clack):
+            # Idle in service: not regenerating and stationary at position 0.
+            packet = {**packet, "gra": 0, "grs": 0}
         values["cycle"] = _decode_cycle(packet, capabilities)
     return ValveDashboardData(**values)
 

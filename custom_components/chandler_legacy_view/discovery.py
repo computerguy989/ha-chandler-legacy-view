@@ -38,12 +38,30 @@ class ValveDiscoveryChange(Enum):
 ValveListener = Callable[[ValveAdvertisement, ValveDiscoveryChange], None]
 
 
-def _merge_incomplete_advertisement(
-    previous: ValveAdvertisement, current: ValveAdvertisement
-) -> ValveAdvertisement:
-    """Merge a newly received incomplete advertisement with previous data."""
+# C6.x valves split the 10-byte Evb034 record across two broadcasts: an
+# 8-byte status prefix (3a07 SS EE HH MM TT VV) in the advertisement and a
+# 4-byte firmware record (3a07 MJ MN) in the scan response. Observed on C6.18
+# (sharwell/ha-chandler-legacy-view#121), where one raw packet rarely holds both.
+_EVB034_STATUS_PREFIX_LENGTH = 8
 
-    return replace(
+
+def _merge_incomplete_advertisement(
+    previous: ValveAdvertisement,
+    current: ValveAdvertisement,
+    status_payload: bytes | None = None,
+) -> ValveAdvertisement:
+    """Merge a newly received incomplete advertisement with previous data.
+
+    ``status_payload`` is the single Chandler manufacturer field from this
+    observation's raw advertisement, including the company identifier, or
+    None. When it is an 8-byte Evb034 status prefix whose valve type and
+    series bytes match the stored record, and the stored record is already a
+    parsed Evb034 (firmware 6.00 or later), its status, error, and time bytes
+    replace the stored ones. Any other payload leaves the stored valve status
+    unchanged, so Evb019 short counter packets are unaffected.
+    """
+
+    merged = replace(
         previous,
         address=current.address,
         name=current.name,
@@ -52,6 +70,37 @@ def _merge_incomplete_advertisement(
         service_data=current.service_data,
         manufacturer_data_complete=current.manufacturer_data_complete,
         valve_data_parsed=current.valve_data_parsed,
+    )
+    if (
+        status_payload is None
+        or len(status_payload) != _EVB034_STATUS_PREFIX_LENGTH
+        or status_payload[:2] != CSI_MANUFACTURER_ID.to_bytes(2, "little")
+        or previous.model != "Evb034"
+        or previous.firmware_version is None
+        or previous.firmware_version < 600
+        or previous.valve_status is None
+        # The prefix repeats the record's type and series bytes; a mismatch
+        # means this is not the same record layout.
+        or status_payload[6] != previous.valve_type_full
+        or status_payload[7] != previous.valve_series_version
+    ):
+        return merged
+    hours, minutes = status_payload[4], status_payload[5]
+    if hours > 23 or minutes > 59:
+        return merged
+    status = _ManufacturerClassification(True, model="Evb034")
+    _apply_valve_status(status, status_payload[2])
+    return replace(
+        merged,
+        valve_status=status.valve_status,
+        salt_sensor_status=status.salt_sensor_status,
+        water_status=status.water_status,
+        bypass_status=status.bypass_status,
+        authentication_required=status.authentication_required,
+        valve_error=status_payload[3],
+        valve_time_hours=hours,
+        valve_time_minutes=minutes,
+        valve_data_parsed=True,
     )
 
 
@@ -872,8 +921,17 @@ class ValveDiscoveryManager:
                 previous_advertisement is not None
                 and not advertisement.manufacturer_data_complete
             ):
+                # Only this observation's raw packet describes current status;
+                # Home Assistant's keyed manufacturer data can be stale.
+                # Use a lone Chandler field only: concatenated fields could add
+                # up to eight bytes without being a status prefix.
+                segments = (
+                    _extract_raw_manufacturer_segments(raw_for_classification)
+                    if isinstance(raw_for_classification, bytes) else []
+                )
+                status_payload = segments[0] if len(segments) == 1 else None
                 advertisement = _merge_incomplete_advertisement(
-                    previous_advertisement, advertisement
+                    previous_advertisement, advertisement, status_payload
                 )
             async_update_device_sw_version(
                 self._hass,

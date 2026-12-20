@@ -325,7 +325,10 @@ class Client:
                 self.peer_access.set()
             return
         assert len(payload) <= min(512, self.mtu_size - 3)
-        assert int.from_bytes(payload[-2:], "little") == crc16(payload[:-2])
+        # Commands written to the valve carry a big-endian CRC (the Legacy View
+        # app's CsBleQueueProcessor.addChunkToQueue); C6.18 hardware NAKs
+        # little-endian ones. Notifications from the valve stay little-endian.
+        assert int.from_bytes(payload[-2:], "big") == crc16(payload[:-2])
         ack = (self.valve.chunk_acknowledgements.popleft()
                if self.valve.chunk_acknowledgements else b"\xcc")
         if ack != b"\xcc":

@@ -248,3 +248,85 @@ async def test_pending_packets_and_subscriptions_are_removed_on_unload(
     await hass.async_block_till_done()
     assert published == []
     assert discovery_manager.devices == {}
+
+
+def c618_report(*, status=0x00, minute=5, firmware=True):
+    """Build fictional C6.18 broadcasts shaped like the hardware's split record.
+
+    The advertisement carries an 8-byte status prefix (status, error, hour,
+    minute, type, series); the firmware record (the hardware sends 06 12)
+    arrives in a separate same-company field that one raw packet only
+    occasionally includes.
+    """
+    prefix = bytes((0x3A, 7, status, 0, 9, minute, 1, 3))
+    segments = (prefix, bytes((0x3A, 7, 0x06, 0x12))) if firmware else (prefix,)
+    return raw_advertisement(*segments) + b"\x06\x09C2_01"
+
+
+async def test_c618_status_only_broadcasts_update_salt_and_bypass(
+    hass, entry_factory, runtime_factory, bluetooth_io, packet_api,
+):
+    await setup_entities(hass, entry_factory, runtime_factory)
+    bluetooth_io.advertise(raw=c618_report())
+    await hass.async_block_till_done()
+    assert state(hass, "_salt").state == "off"
+    assert state(hass, "_bypass").state == "off"
+    firmware = state(hass).attributes["firmware_version"]
+    assert firmware.startswith("C6.")
+    # Almost every C6.18 broadcast is the 8-byte status prefix alone. Without
+    # reading it, a low-salt or bypass change waits hours for a rare packet
+    # that also carries the firmware bytes.
+    bluetooth_io.advertise(raw=c618_report(status=0xA0, minute=6, firmware=False))
+    await hass.async_block_till_done()
+    assert state(hass, "_salt").state == "on"
+    assert state(hass, "_bypass").state == "on"
+    assert state(hass).attributes["valve_time_minutes"] == 6
+    assert state(hass).attributes["firmware_version"] == firmware
+    bluetooth_io.advertise(raw=c618_report(status=0x00, minute=7, firmware=False))
+    await hass.async_block_till_done()
+    assert state(hass, "_salt").state == "off"
+    assert state(hass, "_bypass").state == "off"
+    assert state(hass).attributes["valve_time_minutes"] == 7
+
+
+async def test_c618_status_prefix_before_any_complete_record_invents_no_status(
+    discovery_manager, bluetooth_io, hass, packet_api,
+):
+    # Without a confirmed Evb034 record, 8 bytes could be another layout
+    # (such as an Evb019 counter packet), so salt and bypass stay unknown.
+    bluetooth_io.advertise(raw=c618_report(status=0xA0, firmware=False))
+    await hass.async_block_till_done()
+    valve = discovery_manager.devices["valve-a"]
+    assert (valve.model, valve.salt_sensor_status, valve.bypass_status) == (None, None, None)
+
+
+async def test_evb019_short_counter_packets_keep_previous_status(
+    discovery_manager, bluetooth_io, hass, packet_api,
+):
+    bluetooth_io.advertise(raw=combined_report(status=0x0B, minute=42))
+    await hass.async_block_till_done()
+    # An Evb019 counter packet is also 8 bytes; it must not be read as the
+    # Evb034 status prefix (0x80 would otherwise look like low salt).
+    bluetooth_io.advertise(raw=raw_advertisement(bytes.fromhex("3a07010008158000")))
+    await hass.async_block_till_done()
+    valve = discovery_manager.devices["valve-a"]
+    assert (valve.model, valve.salt_sensor_status, valve.bypass_status) == ("Evb019", 1, 1)
+    assert valve.valve_time_minutes == 42
+
+
+@pytest.mark.parametrize("raw", [
+    # Two short same-company fields that only add up to eight bytes.
+    raw_advertisement(bytes((0x3A, 7, 0xA0, 0)), bytes((0x3A, 7, 9, 6, 1, 3))),
+    # A prefix whose type/series bytes do not match the confirmed record.
+    raw_advertisement(bytes((0x3A, 7, 0xA0, 0, 9, 6, 2, 4))),
+])
+async def test_c618_status_requires_one_matching_prefix_field(
+    discovery_manager, bluetooth_io, hass, packet_api, raw,
+):
+    bluetooth_io.advertise(raw=c618_report())
+    await hass.async_block_till_done()
+    bluetooth_io.advertise(raw=raw + b"\x06\x09C2_01")
+    await hass.async_block_till_done()
+    valve = discovery_manager.devices["valve-a"]
+    # A false low-salt or bypass alert is worse than a delayed true one.
+    assert (valve.salt_sensor_status, valve.bypass_status, valve.valve_time_minutes) == (0, 0, 5)

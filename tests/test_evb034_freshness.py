@@ -12,6 +12,7 @@ from homeassistant.util import dt as dt_util
 from evb034_packets import frames
 from test_evb034_entities import setup_readings, sensor_id
 from test_polling_policy import refresh_action
+from custom_components.chandler_legacy_view.const import DOMAIN as DOMAIN_FOR_CYCLE
 
 
 async def session(hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
@@ -278,3 +279,94 @@ async def test_completed_on_demand_snapshot_expires_after_its_interval_and_grace
     assert float(hass.states.get(usage).state) == 123
     await age_from(clock, received, 1200.1)
     assert hass.states.get(usage).state == "unavailable"
+
+
+def cycle_entity(hass, platform, suffix):
+    entity_id = er.async_get(hass).async_get_entity_id(platform, DOMAIN_FOR_CYCLE, f"valve-a_{suffix}")
+    assert entity_id is not None
+    return hass.states.get(entity_id)
+
+
+IDLE_C6X = {"dwu": 0, "gpf": 0, "drcp": 0, "drtr": 0}
+
+
+async def test_c618_idle_cycle_is_inferred_and_kept_current_by_session_traffic(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+):
+    # C6.18 hardware omits gra/grs while idle and repeats cycle fields only
+    # when they change (sharwell/ha-chandler-legacy-view#121). Without an
+    # inferred idle state the cycle entities never become available, and an
+    # idle reading would expire about two minutes after login.
+    _, _, _, owner = await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+        firmware=618, initial=IDLE_C6X,
+    )
+    assert cycle_entity(hass, "sensor", "current_cycle").state == "service"
+    assert cycle_entity(hass, "binary_sensor", "regeneration_active").state == "off"
+    assert cycle_entity(hass, "binary_sensor", "valve_moving").state == "off"
+    for _ in range(3):
+        await clock.advance(90)
+        await receive(owner, {"dwu": 0}, clock)
+        assert cycle_entity(hass, "sensor", "current_cycle").state == "service"
+
+
+async def test_c618_explicit_regeneration_report_is_not_overridden(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+):
+    _, _, _, owner = await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+        firmware=618, initial=IDLE_C6X,
+    )
+    await receive(owner, {"gra": 1, "grs": 5, "drcp": 1, "drtr": 3, "drtt": 1}, clock)
+    await clock.until(lambda: cycle_entity(hass, "sensor", "current_cycle").state == "backwash")
+    assert cycle_entity(hass, "binary_sensor", "regeneration_active").state == "on"
+
+
+async def test_idle_inference_is_limited_to_c618(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+):
+    # Other firmware has no hardware evidence for the omission, so a report
+    # without gra/grs keeps the reference interpretation (no confirmed step).
+    await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+        firmware=622, initial=IDLE_C6X,
+    )
+    assert cycle_entity(hass, "sensor", "current_cycle").state == "unavailable"
+
+
+async def test_c618_idle_cycle_recovers_when_traffic_resumes_after_silence(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+):
+    # Every reading expires after a silence gap. Ordinary readings recover on
+    # the next live update; the idle cycle must recover with them even though
+    # the valve never repeats its unchanged cycle fields.
+    _, _, _, owner = await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+        firmware=618, initial=IDLE_C6X,
+    )
+    await clock.advance(130)
+    assert cycle_entity(hass, "sensor", "current_cycle").state == "unavailable"
+    await receive(owner, {"dwu": 0}, clock)
+    await clock.until(lambda: hass.states.get(sensor_id(hass, "water_usage_today")).state != "unavailable")
+    assert cycle_entity(hass, "sensor", "current_cycle").state == "service"
+
+
+@pytest.mark.parametrize("report", [
+    {"gra": -1, "grs": -1, "drcp": 0, "drtr": 0},
+    {"dps": 1, "drcp": 0, "drtr": 0},
+])
+async def test_c618_invalid_motion_or_active_soak_is_not_reported_as_service(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock, report,
+):
+    # Only omitted gra/grs mean idle. An invalid report or an active brine
+    # soak must not turn a regeneration step into "service" (which would also
+    # re-enable the Regenerate now button mid-cycle).
+    _, _, _, owner = await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+        firmware=618, initial={"dwu": 0, "gpf": 0},
+    )
+    await receive(owner, {"gra": 1, "grs": 5, "drcp": 1, "drtr": 3, "drtt": 1}, clock)
+    await clock.until(lambda: cycle_entity(hass, "sensor", "current_cycle").state == "backwash")
+    await receive(owner, report, clock)
+    await clock.drain()
+    assert cycle_entity(hass, "sensor", "current_cycle").state != "service"

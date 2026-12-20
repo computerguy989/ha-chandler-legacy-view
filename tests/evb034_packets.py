@@ -12,7 +12,8 @@ def crc16(data):
     return state
 
 
-def frames(packet, size=20):
+def frames(packet, size=20, crc_byteorder="little"):
+    """Frame a packet as the valve sends it (little-endian CRC by default)."""
     raw = (json.dumps(packet, separators=(",", ":")).encode()
            if isinstance(packet, dict) else packet)
     result = []
@@ -20,8 +21,17 @@ def frames(packet, size=20):
         part, raw = raw[:size - 3], raw[size - 3:]
         flag = (0x80 if not result else 0) | (0 if raw else 0x40)
         body = bytes((flag,)) + part
-        result.append(body + crc16(body).to_bytes(2, "little"))
+        result.append(body + crc16(body).to_bytes(2, crc_byteorder))
     return result
+
+
+def command_frames(packet, size=20):
+    """Frame a command as Home Assistant must write it to the valve.
+
+    The Legacy View app appends outbound CRCs big-endian, and C6.18 hardware
+    NAKs commands framed with a little-endian CRC.
+    """
+    return frames(packet, size, crc_byteorder="big")
 
 
 def password_pin(payload, counter):

@@ -8,7 +8,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.chandler_legacy_view.const import DOMAIN
-from evb034_packets import frames
+from evb034_packets import command_frames, frames
 from test_cycle_status import cycle_dashboard, cycle_state, setup_cycle_valve
 
 
@@ -151,7 +151,7 @@ async def test_evb034_missing_or_negative_ack_does_not_replay_cycle_frame(
     valve.chunk_acknowledgements.append(ack)
     with pytest.raises(HomeAssistantError, match="acknowledge|unconfirmed"):
         await clock.run(press(hass, "regenerate_now"))
-    [wire_command] = frames({"grn": 0})
+    [wire_command] = command_frames({"grn": 0})
     assert sum(payload == wire_command for _, payload in valve.writes) == 1
     assert valve.cycle_writes == []
 

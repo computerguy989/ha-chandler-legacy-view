@@ -97,7 +97,7 @@ class ValveCycleReading(ValveCycleEntity):
         """Require presence, support, and a current value for this reading."""
         return (
             self._connection.available and self.supported
-            and self._connection.reading_is_current(CYCLE_READING)
+            and self._connection.reading_is_published(CYCLE_READING)
             and self._value is not None
         )
 

@@ -130,6 +130,12 @@ _DISPLAY_READBACK_TIMEOUT_SECONDS = 9
 _CYCLE_STATUS_TIMEOUT_SECONDS = 9
 _RESET_BUFFER_TIMEOUT_SECONDS = 5
 _DISCONNECT_TIMEOUT_SECONDS = 30
+# Chandler's Signature API guide (api-special-commands.md) recommends a raw
+# "R" right before disconnecting so a C6.x valve releases its single link,
+# then waits 150 ms before the client disconnect. C6.18 valves that were only
+# dropped by GATT disconnect stopped accepting connections until power cycled.
+_EVB034_GRACEFUL_DISCONNECT = b"R"
+_EVB034_GRACEFUL_DISCONNECT_DELAY_SECONDS = 0.15
 _DASHBOARD_PACKET_COUNT = 6
 _DEFAULT_SERIAL_NUMBER = "FFFFFFFF"
 _MAX_AUTHENTICATION_ATTEMPTS = 4
@@ -315,6 +321,10 @@ class ValveConnection:
         self._display_batch: _DisplayBatch | None = None
         self._unloaded = False
         self._next_connection_time: datetime | None = None
+        # Automatic on-demand retries back off after consecutive attempts
+        # without a validated reading; manual refreshes keep the fixed cooldown.
+        self._consecutive_failed_attempts = 0
+        self._automatic_retry_time: float | None = None
         self._cooldown_cancel: CALLBACK_TYPE | None = None
         self._request_characteristic: tuple[str, set[str]] | None = None
         self._serial_number: str | None = None
@@ -352,6 +362,9 @@ class ValveConnection:
         self._evb034_subscriptions: list[str] = []
         self._evb034_packet: dict | None = None
         self._evb034_eligible: set[str] = set()
+        # Keys eligible in the previous session, shown (not trusted for
+        # commands) until the next session publishes or freshness expires.
+        self._evb034_carryover: set[str] = set()
         self._evb034_received_readings: dict = {}
         self._evb034_received_times: dict[str, float] = {}
         self._evb034_position_changed_at = float("-inf")
@@ -852,6 +865,20 @@ class ValveConnection:
             return key in self._evb034_eligible and self._freshness.current(key)
         return self._freshness.current(key)
 
+    def reading_is_published(self, key: str) -> bool:
+        """Return whether an entity may keep showing a READINGS key's last value.
+
+        Like reading_is_current, but an Evb034 key eligible in the previous
+        session stays published while a new session connects, until that
+        session publishes a baseline or the key's freshness deadline passes.
+        Without this, each on-demand poll briefly made readings unavailable
+        between identification and the first update. Commands and other
+        decisions that need the current session must use reading_is_current.
+        """
+        if self.reading_is_current(key):
+            return True
+        return key in self._evb034_carryover and self._freshness.current(key)
+
     def add_freshness_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
         """Subscribe to freshness changes without an initial callback.
 
@@ -881,6 +908,8 @@ class ValveConnection:
             return True
         if self._preferences and self._preferences.entry.pref_disable_polling:
             return False
+        if self._automatic_retry_time is not None and self._hass.loop.time() < self._automatic_retry_time:
+            return False
         return (
             self._recovery_requested or self._last_attempt_failed
             or self._last_confirmation_time is None
@@ -896,9 +925,20 @@ class ValveConnection:
                 or self._authentication_failed
                 or (self._preferences and self._preferences.entry.pref_disable_polling)):
             return
-        delay = 0 if self._automatic_poll_due() else max(
-            0, self._last_confirmation_time + self.on_demand_poll_interval - self._hass.loop.time()
+        now = self._hass.loop.time()
+        retry_at = self._automatic_retry_time or 0
+        retry_pending = (
+            self._recovery_requested or self._last_attempt_failed
+            or self._last_confirmation_time is None
         )
+        if self._automatic_poll_due():
+            delay = 0
+        elif retry_pending:
+            delay = max(0, retry_at - now)
+        else:
+            # A failed non-due attempt (such as a manual refresh) must not
+            # replace the regular due time with an earlier no-op wakeup.
+            delay = max(0, max(self._last_confirmation_time + self.on_demand_poll_interval, retry_at) - now)
         if self._next_connection_time is not None:
             delay = max(delay, (self._next_connection_time - dt_util.utcnow()).total_seconds())
         self._due_cancel = async_call_later(self._hass, max(0.01, delay), self._handle_due_poll)
@@ -1280,6 +1320,10 @@ class ValveConnection:
         self._freshness.activate()
         if self._automatic_poll_due():
             self._hass.async_create_task(self.async_poll(automatic=True))
+        elif self._due_cancel is None:
+            # An advertisement during backoff, such as after a brief loss of
+            # availability, must leave a timer for the next automatic attempt.
+            self._schedule_next_poll()
 
     def _cancel_cooldown(self) -> None:
         """Cancel any scheduled retry callback."""
@@ -1292,6 +1336,34 @@ class ValveConnection:
         """Record the time when the next connection attempt is allowed."""
 
         self._next_connection_time = dt_util.utcnow() + CONNECTION_MIN_RETRY_INTERVAL
+
+    def _update_automatic_retry_backoff(self, failed: bool) -> None:
+        """Space automatic retries after attempts that produced no reading.
+
+        The first retry keeps the fixed cooldown; each further consecutive
+        failure doubles the delay, capped at the on-demand poll interval. A
+        validated reading clears the backoff. C6.18 valves whose Bluetooth
+        stopped accepting connections were otherwise retried every cooldown,
+        about 120 times an hour, until they were power cycled.
+        """
+
+        if not failed:
+            self._consecutive_failed_attempts = 0
+            self._automatic_retry_time = None
+            return
+        self._consecutive_failed_attempts += 1
+        minimum = CONNECTION_MIN_RETRY_INTERVAL.total_seconds()
+        delay = min(
+            minimum * 2 ** min(self._consecutive_failed_attempts - 1, 16),
+            max(minimum, self.on_demand_poll_interval),
+        )
+        self._automatic_retry_time = self._hass.loop.time() + delay
+        if self._consecutive_failed_attempts > 1:
+            _LOGGER.debug(
+                "Valve %s produced no reading in %d consecutive attempts; "
+                "next automatic attempt in %.0f seconds",
+                self._address, self._consecutive_failed_attempts, delay,
+            )
 
     def _schedule_cooldown_retry(self, delay: float) -> None:
         """Schedule a poll retry once the cooldown expires."""
@@ -1826,6 +1898,7 @@ class ValveConnection:
             if connection_attempted:
                 self._set_connection_cooldown()
                 failed = self._reading_revision == revision
+                self._update_automatic_retry_backoff(failed)
                 self._last_attempt_failed = failed and (due or self._recovery_requested)
                 if failed and not self._unloaded:
                     self._freshness.failed_attempt(due=due)
@@ -1953,6 +2026,8 @@ class ValveConnection:
     async def _async_fetch_evb034(self, client: BaseBleakClient) -> bool:
         """Identify/authenticate Evb034, then consume its notification readings."""
         self._evb034_packet = None
+        if self._evb034_eligible:
+            self._evb034_carryover = set(self._evb034_eligible)
         self._evb034_eligible.clear()
         self._evb034_received_readings.clear()
         self._evb034_received_times.clear()
@@ -2140,6 +2215,8 @@ class ValveConnection:
         if not present and not self._evb034_eligible:
             return False
         self._evb034_eligible.update(present)
+        if present:
+            self._evb034_carryover.clear()
         self._dashboard_data = data
         self._evb034_published_time = received_at
         if present:
@@ -2316,9 +2393,12 @@ class ValveConnection:
     def _invalidate_evb034_session(self, client, reason: str) -> None:
         if client is not self._evb034_client:
             return
-        eligible = set(self._evb034_eligible)
+        # Carried-over keys are displayed only on the assumption that the new
+        # session will confirm them; an invalidated session withdraws them too.
+        eligible = self._evb034_eligible | self._evb034_carryover
         self._evb034_reading_ready = False
         self._evb034_eligible.clear()
+        self._evb034_carryover.clear()
         self._freshness.invalidate(eligible, reason)
         self._notify_freshness()
 
@@ -2631,6 +2711,36 @@ class ValveConnection:
 
         return sent
 
+    async def _async_send_evb034_graceful_disconnect(self, client: BaseBleakClient) -> bool:
+        """Ask a C6.x valve to release its Bluetooth link before disconnecting.
+
+        Writes the unframed ``R`` command to the request characteristic that
+        the session used. Best effort: returns False without raising when the
+        characteristic is unknown or the write fails or times out. The caller
+        still owns the GATT disconnect and the post-command delay.
+        """
+
+        resolved = self._request_characteristic
+        if resolved is None:
+            return False
+        uuid, properties = resolved
+        try:
+            await self._async_client_operation(
+                client, client.write_gatt_char(
+                    uuid, _EVB034_GRACEFUL_DISCONNECT,
+                    response="write_without_response" not in properties,
+                ), "Evb034 graceful disconnect",
+            )
+        except TimeoutError:
+            return False
+        except BLEAK_RETRY_EXCEPTIONS as exc:
+            _LOGGER.debug(
+                "Unable to send graceful disconnect to valve %s: %s", self._address, exc
+            )
+            return False
+        _LOGGER.debug("Sent graceful disconnect to valve %s", self._address)
+        return True
+
     async def _async_disconnect_client(self, client: BaseBleakClient) -> None:
         """Drain bounded reset and disconnect attempts before releasing the client."""
 
@@ -2662,11 +2772,22 @@ class ValveConnection:
                                 await read
                         if self._evb034_client is client:
                             session = self._evb034_session
-                            if session is not None:
-                                await session.close()
-                            await self._async_unsubscribe_notifications(
-                                client, self._evb034_subscriptions
-                            )
+                            try:
+                                await self._async_unsubscribe_notifications(
+                                    client, self._evb034_subscriptions
+                                )
+                                # Closing the session cancels its receiver, which
+                                # expires this generation; release the link first.
+                                if (
+                                    not owner.expired and client.is_connected
+                                    and await self._async_send_evb034_graceful_disconnect(client)
+                                ):
+                                    await asyncio.sleep(_EVB034_GRACEFUL_DISCONNECT_DELAY_SECONDS)
+                            finally:
+                                # A timed-out or failed release must still stop
+                                # the receiver task before the session is dropped.
+                                if session is not None:
+                                    await session.close()
                         elif not owner.expired and await self._async_send_reset_buffer_packet(client):
                             await asyncio.sleep(0.1)
                 except TimeoutError:

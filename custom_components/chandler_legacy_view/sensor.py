@@ -127,7 +127,7 @@ class ValveDashboardSensor(ChandlerValveEntity, SensorEntity):
     def _update_availability(self) -> None:
         self._attr_available = (
             self._bluetooth_available and self.supports(self._connection.entity_capabilities)
-            and self._connection.reading_is_current(self._freshness_key)
+            and self._connection.reading_is_published(self._freshness_key)
         )
 
     @callback

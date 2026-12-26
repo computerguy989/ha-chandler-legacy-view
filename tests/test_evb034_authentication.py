@@ -181,3 +181,50 @@ async def test_password_uses_the_identification_counters_low_byte(
     await clock.run(connection.async_poll())
     assert connection.last_success is not None
     assert connection.evb034_packet["dlc"] == counter
+
+
+async def test_c6x_poll_asks_valve_to_release_link_before_disconnecting(
+    hass, runtime_factory, bluetooth_io, transport, clock,
+):
+    # C6.18 valves that were only dropped by GATT disconnect stopped accepting
+    # connections until power cycled; Chandler's API guide recommends a raw
+    # "R" right before disconnecting so the valve releases its single link.
+    _, connection, valve, _ = await setup_valve(hass, runtime_factory, bluetooth_io, transport)
+    await clock.run(connection.async_poll())
+    await hass.async_block_till_done()
+    assert connection.last_success is not None
+    client = valve.clients[0]
+    assert valve.graceful_disconnects == [client]
+    assert [payload for owner, payload in valve.writes if owner is client][-1] == b"R"
+    assert client.disconnects == 1
+    assert not client.is_connected
+
+
+async def test_legacy_valve_never_receives_c6x_release_command(connection_factory, transport, clock):
+    connection = connection_factory()
+    await clock.run(connection.async_poll())
+    valve = transport.valve()
+    assert valve.clients[0].disconnects == 1
+    assert b"R" not in [payload for _, payload in valve.writes]
+    assert valve.graceful_disconnects == []
+
+
+def evb034_receivers():
+    # Resource-ownership check: an Evb034 session's receiver is an internal
+    # task, and a leaked one would wait on its queue for the life of HA.
+    return [task for task in asyncio.all_tasks()
+            if not task.done() and getattr(task.get_coro(), "__name__", "") == "_receive_loop"]
+
+
+async def test_stalled_release_command_still_closes_the_session_receiver(
+    hass, runtime_factory, bluetooth_io, transport, clock,
+):
+    _, connection, valve, _ = await setup_valve(hass, runtime_factory, bluetooth_io, transport)
+    valve.operations["graceful_disconnect"].block()
+    await clock.run(connection.async_poll())
+    await clock.until(lambda: valve.clients[0].disconnects == 1, budget=60)
+    await clock.drain()
+    assert connection.last_success is not None
+    assert evb034_receivers() == []
+    valve.operations["graceful_disconnect"].release.set()
+    await clock.drain()

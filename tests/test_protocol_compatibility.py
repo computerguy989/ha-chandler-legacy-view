@@ -97,10 +97,13 @@ async def test_unsigned_only_password_warns_only_for_previously_unprotected_acce
         assert len(records) == 1
         assert records[0].levelno == logging.WARNING
         assert "DeviceList allowed Dashboard access" in records[0].getMessage()
-    assert "1234" not in caplog.text
-    assert "2468" not in caplog.text
-    assert response.hex() not in caplog.text
-    assert "902a527590" not in caplog.text
+    # Check emitted messages, not caplog.text: its source line numbers are
+    # not log content and can coincidentally contain a test passcode.
+    messages = "\n".join(caplog.messages)
+    assert "1234" not in messages
+    assert "2468" not in messages
+    assert response.hex() not in messages
+    assert "902a527590" not in messages
 
 
 @pytest.mark.parametrize("known_protocol", [False, True])

@@ -206,7 +206,10 @@ async def test_a_change_received_during_cleanup_starts_only_after_release(
     attempts = len(transport.attempts)
     latest = asyncio.create_task(write_display(hass, False))
     await clock.drain()
-    assert len(transport.attempts) == attempts and source.is_connected
+    # C6.x valves may already have ended the link after the graceful release
+    # request; ownership is held until the client disconnect itself finishes.
+    assert len(transport.attempts) == attempts and not first.done()
+    assert source.is_connected == (firmware < 600)
     assert len(valve.display_writes) == 1
     gate.release.set()
     await clock.run(asyncio.gather(first, latest))

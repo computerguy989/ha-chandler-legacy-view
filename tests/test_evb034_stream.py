@@ -71,7 +71,11 @@ async def test_receiver_failure_releases_simulated_owner_before_long_interval(
     callback = owner.notification_history[0]
     for _ in range(140):
         callback(None, bytearray(b"\xcc"))
-    await clock.until(lambda: not owner.is_connected, budget=10)
+    # The valve ends the link after the graceful request; cleanup still owns
+    # the client disconnect that releases the simulated owner.
+    await clock.until(lambda: owner.disconnects == 1, budget=10)
+    assert not owner.is_connected
+    assert valve.graceful_disconnects == [owner]
     assert owner.disconnects == 1
     assert owner.notifications == {}
     assert all(task.done() for task in owner.peer_tasks)

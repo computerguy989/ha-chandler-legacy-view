@@ -104,12 +104,14 @@ class Valve:
         self.report_display_off = True
         self.display_writes = []
         self.cycle_writes = []
+        self.graceful_disconnects = []
         self.cycle_replies = deque()
         self.status_bits = 0
         self.legacy_service_discovery = False
         self.operations = {name: Operation() for name in
                            ("connect", "identify", "device_list", "authenticate", "dashboard", "reset", "disconnect", "timeout",
-                            "start_notify", "stop_notify", "services", "display_setting", "cycle_action")}
+                            "start_notify", "stop_notify", "services", "display_setting", "cycle_action",
+                            "graceful_disconnect")}
 
     def authenticated(self, counter=23):
         self.device_lists.append([device_list_frame(status=0, counter=counter)])
@@ -299,6 +301,15 @@ class Client:
             self.peer_ack.put_nowait(payload)
             return
         if payload in (b"\xe0", b"\xf0"):
+            return
+        if payload == b"R":
+            # Signature API special command: the valve gracefully ends the
+            # link itself, so no further notifications follow the request.
+            await self.valve.operations["graceful_disconnect"].run()
+            self.valve.graceful_disconnects.append(self)
+            for task in self.peer_tasks:
+                task.cancel()
+            self.is_connected = False
             return
         if payload in (b"\xc2", b"\xc3"):
             await self.valve.operations["timeout"].run()

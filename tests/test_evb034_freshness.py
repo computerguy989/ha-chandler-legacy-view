@@ -370,3 +370,91 @@ async def test_c618_invalid_motion_or_active_soak_is_not_reported_as_service(
     await receive(owner, report, clock)
     await clock.drain()
     assert cycle_entity(hass, "sensor", "current_cycle").state != "service"
+
+
+async def test_readings_stay_published_while_the_next_on_demand_session_connects(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+):
+    # Each on-demand poll used to clear the previous session's eligibility at
+    # identification, so live C6.18 sensors flickered unavailable every poll.
+    _, connection, valve, _ = await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock, persistent=False,
+    )
+    usage, flow = sensor_id(hass, "water_usage_today"), sensor_id(hass, "present_flow")
+    changes = []
+    @callback
+    def record(event):
+        if event.data["entity_id"] in (usage, flow) and event.data["new_state"] is not None:
+            changes.append((event.data["entity_id"], event.data["new_state"].state))
+    remove = hass.bus.async_listen(EVENT_STATE_CHANGED, record)
+    try:
+        await clock.advance(31)
+        gate = valve.operations["dashboard"].block()
+        gate.started.clear()
+        valve.stream_enabled = True
+        valve.dashboards.append(frames({"dwu": 98700, "gpf": 250}))
+        poll = asyncio.create_task(connection.async_poll())
+        # The new session is identified and authenticated but has not yet
+        # delivered readings; the previous values remain on display.
+        await clock.run(gate.started.wait())
+        await clock.drain()
+        assert float(hass.states.get(usage).state) == 123
+        assert float(hass.states.get(flow).state) == 1.5
+        gate.release.set()
+        await clock.run(poll)
+    finally:
+        remove()
+    assert float(hass.states.get(usage).state) == 987
+    assert float(hass.states.get(flow).state) == 2.5
+    assert ("unavailable" not in [state for _, state in changes]), changes
+    assert len(valve.clients) == 2
+
+
+async def test_previous_session_readings_do_not_permit_cycle_commands(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+):
+    # Displayed carryover values are not current-session evidence: commands
+    # that depend on the valve's state still require the new session's data.
+    _, connection, valve, _ = await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock, persistent=False,
+        initial={"dwu": 12300, "gpf": 150, "gra": 0, "grs": 0, "drcp": 0, "drtr": 0},
+    )
+    assert connection.reading_is_current("water_usage_today")
+    gate = valve.operations["dashboard"].block()
+    gate.started.clear()
+    await clock.advance(31)
+    valve.stream_enabled = True
+    poll = asyncio.create_task(connection.async_poll())
+    await clock.run(gate.started.wait())
+    await clock.drain()
+    assert connection.reading_is_published("water_usage_today")
+    assert not connection.reading_is_current("water_usage_today")
+    gate.release.set()
+    await clock.run(poll)
+
+
+async def test_failed_session_withdraws_readings_carried_over_from_the_previous_one(
+    hass, entry_factory, runtime_factory, bluetooth_io, transport, clock,
+):
+    # Carryover assumes the new session will confirm the previous values. When
+    # that session is invalidated before publishing, they must not stay shown.
+    _, connection, valve, _ = await session(
+        hass, entry_factory, runtime_factory, bluetooth_io, transport, clock, persistent=False,
+    )
+    usage = sensor_id(hass, "water_usage_today")
+    await clock.advance(31)
+    gate = valve.operations["dashboard"].block()
+    gate.started.clear()
+    valve.stream_enabled = True
+    poll = asyncio.create_task(connection.async_poll())
+    await clock.run(gate.started.wait())
+    await clock.drain()
+    assert float(hass.states.get(usage).state) == 123
+    owner = valve.clients[-1]
+    receiver = owner.notification_history[-1]
+    for _ in range(140):
+        receiver(None, bytearray(b"\xcc"))
+    await clock.until(lambda: hass.states.get(usage).state == "unavailable", budget=10)
+    gate.release.set()
+    await clock.run(poll)
+    assert hass.states.get(usage).state == "unavailable"

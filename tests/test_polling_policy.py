@@ -331,3 +331,116 @@ async def test_invalid_on_demand_option_does_not_change_saved_interval(
             await hass.config_entries.options.async_configure(flow["flow_id"], user_input={ON_DEMAND_INTERVAL: interval})
     assert dict(entry.options) == original
     assert connection.on_demand_poll_interval == 900
+
+
+async def observe_attempts(clock, bluetooth_io, transport, seconds, step=10):
+    """Advance virtual time with regular advertisements; return attempt offsets."""
+    loop = asyncio.get_running_loop()
+    start, seen, offsets = loop.time(), len(transport.attempts), []
+    while loop.time() - start < seconds:
+        bluetooth_io.advertise()
+        await clock.advance(step)
+        while len(transport.attempts) > seen:
+            seen += 1
+            offsets.append(loop.time() - start)
+    return offsets
+
+
+async def test_refused_connections_back_off_instead_of_retrying_every_cooldown(
+    hass, runtime_factory, bluetooth_io, transport, clock,
+):
+    # A C6.18 valve whose Bluetooth stopped accepting connections was retried
+    # every 30-second cooldown, about 120 attempts an hour, until the owner
+    # power cycled it. Automatic retries now double up to the poll interval.
+    _, connection, usage = await setup_readings(hass, runtime_factory, bluetooth_io)
+    valve = transport.valve()
+    valve.firmware_version = 440
+    valve.operations["connect"].failure = OSError("valve refuses connections")
+    await clock.run(hass.async_start())
+    await clock.until(lambda: len(transport.attempts) == 1)
+    offsets = await observe_attempts(clock, bluetooth_io, transport, 3600)
+    # Expected retries near 30, 90, 210, 450, 930, 1830 and 2730 seconds.
+    assert 5 <= len(offsets) <= 8
+    gaps = [later - earlier for earlier, later in zip([0, *offsets], offsets)]
+    assert gaps[0] <= 41, offsets
+    # Offsets are observed at 10-second steps, so equal capped gaps can differ
+    # by one step; the spacing must still never shrink beyond that.
+    assert all(later >= earlier - 11 for earlier, later in zip(gaps, gaps[1:])), offsets
+    assert gaps[-1] >= 4 * gaps[0], offsets
+    assert max(gaps) <= connection.on_demand_poll_interval + 11, offsets
+    assert connection.last_success is None
+
+
+async def test_a_successful_reading_resets_backoff(
+    hass, runtime_factory, bluetooth_io, transport, clock,
+):
+    _, connection, usage = await setup_readings(hass, runtime_factory, bluetooth_io)
+    valve = transport.valve()
+    valve.firmware_version = 440
+    valve.operations["connect"].failure = OSError("valve refuses connections")
+    await clock.run(hass.async_start())
+    await observe_attempts(clock, bluetooth_io, transport, 1000)
+    valve.operations["connect"].failure = None
+    await clock.until(lambda: connection.last_success is not None, budget=910)
+    await clock.until(lambda: not valve.clients[-1].is_connected, budget=10)
+    # The next due read fails again; its retry uses the base cooldown rather
+    # than continuing the earlier, longer backoff.
+    valve.operations["connect"].failure = OSError("valve refuses connections")
+    offsets = await observe_attempts(clock, bluetooth_io, transport, 960)
+    assert len(offsets) >= 2
+    assert offsets[1] - offsets[0] <= 41
+
+
+async def test_manual_refresh_is_not_delayed_by_automatic_backoff(
+    hass, runtime_factory, bluetooth_io, transport, clock, refresh_action,
+):
+    _, connection, usage = await setup_readings(hass, runtime_factory, bluetooth_io)
+    valve = transport.valve()
+    valve.firmware_version = 440
+    valve.operations["connect"].failure = OSError("valve refuses connections")
+    await clock.run(hass.async_start())
+    offsets = await observe_attempts(clock, bluetooth_io, transport, 600)
+    assert len(offsets) >= 3
+    valve.operations["connect"].failure = None
+    started = asyncio.get_running_loop().time()
+    await clock.run(refresh_action(usage), budget=60)
+    assert asyncio.get_running_loop().time() - started <= 40
+    assert connection.last_success is not None
+
+
+async def test_failed_manual_refresh_keeps_the_regular_due_poll(
+    hass, runtime_factory, bluetooth_io, transport, clock, refresh_action,
+):
+    # A failed refresh between due reads sets a short automatic retry time.
+    # The timer must still fire at the regular due time without advertisements.
+    _, connection, usage = await setup_readings(hass, runtime_factory, bluetooth_io)
+    valve = transport.valve()
+    valve.firmware_version = 440
+    await clock.run(hass.async_start())
+    await clock.until(lambda: valve.clients and not valve.clients[-1].is_connected)
+    await clock.advance(500)
+    valve.operations["connect"].failure = OSError("valve refuses connections")
+    with pytest.raises(HomeAssistantError):
+        await clock.run(refresh_action(usage))
+    valve.operations["connect"].failure = None
+    attempts = len(transport.attempts)
+    await clock.until(lambda: len(transport.attempts) > attempts, budget=420)
+    await clock.until(lambda: len(valve.clients) == 2 and not valve.clients[-1].is_connected, budget=30)
+
+
+async def test_advertisement_during_backoff_restores_the_retry_timer(
+    hass, runtime_factory, bluetooth_io, transport, clock,
+):
+    _, connection, usage = await setup_readings(hass, runtime_factory, bluetooth_io)
+    valve = transport.valve()
+    valve.firmware_version = 440
+    valve.operations["connect"].failure = OSError("valve refuses connections")
+    await clock.run(hass.async_start())
+    await observe_attempts(clock, bluetooth_io, transport, 100)
+    # Briefly unavailable, then a single advertisement before the retry time.
+    connection.mark_unavailable()
+    await clock.drain()
+    bluetooth_io.advertise()
+    await clock.drain()
+    valve.operations["connect"].failure = None
+    await clock.until(lambda: connection.last_success is not None, budget=400)
